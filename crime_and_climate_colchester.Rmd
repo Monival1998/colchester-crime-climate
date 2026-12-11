@@ -1,0 +1,765 @@
+---
+title: "Crime and Climate in Colchester: A Data Story"
+subtitle: "MA304 Data Visualisation | 2025 Policing Dataset"
+author: "Mónica Valeria Galindo Madrigal"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.align  = "center",
+  fig.width  = 9,
+  fig.height = 5.5
+)
+```
+
+```{r libraries}
+# Core data manipulation
+library(tidyverse)
+library(lubridate)
+
+# Static visualisation
+library(ggplot2)
+library(scales)
+library(patchwork)
+library(ggridges)
+library(GGally)
+
+# Interactive visualisation
+library(plotly)
+library(leaflet)
+library(htmlwidgets)
+
+# Tables
+library(knitr)
+library(kableExtra)
+
+# Correlation
+library(corrplot)
+```
+
+---
+
+# Introduction
+
+This report analyses 5,956 street-level crime incidents recorded in Colchester during 2025, together with daily weather observations from a nearby meteorological station. The aim is to explore whether weather conditions may influence criminal activity in a mid-sized English town, and to identify which types of crime appear to be more sensitive to these changes.
+Colchester provides an interesting case study for this analysis. Founded as a Roman settlement, it is one of the oldest recorded towns in Britain and combines a historic city centre with a large student population and a military garrison, which creates a diverse social environment. The crime data were obtained from the UK Police API and cover the full calendar year, while the weather data include daily measurements such as temperature, precipitation, sunshine hours, wind speed and cloud cover. The report is structured in three main stages: first, the crime data are explored independently to understand the distribution of offence types and how total incidents vary over time; next, the weather variables are examined to identify seasonal patterns; and finally, both datasets are combined to investigate whether any observable trends in crime may be associated with changes in weather conditions.
+
+---
+
+# Data Preparation
+
+```{r load-data}
+crime <- read_csv("crime25.csv", show_col_types = FALSE)
+temp  <- read_csv("temp25.csv",  show_col_types = FALSE)
+```
+
+```{r clean-crime}
+# Clean and format the crime data
+crime <- crime %>%
+  rename(month = date) %>%
+  mutate(
+    month          = as.character(month),
+    month_date     = ym(month),
+    month_num      = month(month_date),
+    month_label    = month(month_date, label = TRUE, abbr = TRUE),
+    category       = str_replace_all(category, "-", " ") %>% str_to_title(),
+    outcome_status = replace_na(outcome_status, "Unknown")
+  )
+```
+
+```{r clean-temp}
+# Format dates and add month columns
+temp <- temp %>%
+  mutate(
+    Date        = ymd(Date),
+    month       = format(Date, "%Y-%m"),
+    month_date  = ym(month),
+    month_num   = month(Date),
+    month_label = month(Date, label = TRUE, abbr = TRUE)
+  )
+
+# Summarise daily weather into monthly averages
+temp_month <- temp %>%
+  group_by(month, month_date, month_label) %>%
+  summarise(
+    avg_temp   = mean(TemperatureCAvg, na.rm = TRUE),
+    max_temp   = mean(TemperatureCMax, na.rm = TRUE),
+    min_temp   = mean(TemperatureCMin, na.rm = TRUE),
+    total_rain = sum(Precmm,           na.rm = TRUE),
+    sun_hours  = sum(SunD1h,           na.rm = TRUE),
+    avg_wind   = mean(WindkmhInt,      na.rm = TRUE),
+    avg_humid  = mean(HrAvg,           na.rm = TRUE),
+    .groups    = "drop"
+  )
+```
+
+```{r merged-data}
+# Monthly crime totals
+crime_month <- crime %>%
+  group_by(month, month_date, month_label) %>%
+  summarise(total_crimes = n(), .groups = "drop")
+
+# Monthly counts by category
+cat_monthly <- crime %>%
+  group_by(month, month_date, month_label, category) %>%
+  summarise(count = n(), .groups = "drop")
+
+# Join crime and weather data
+merged <- crime_month %>%
+  left_join(temp_month, by = c("month", "month_date", "month_label"))
+```
+
+---
+
+# The Crime Landscape
+
+## A Year of Crime in Numbers
+
+Before looking at trends over time, it is worth taking stock of the raw picture. Table 1 breaks down incident counts by crime category and month across all of 2025.
+
+```{r two-way-table}
+tbl <- crime %>%
+  count(month_label, category) %>%
+  pivot_wider(names_from  = month_label,
+              values_from = n,
+              values_fill = 0) %>%
+  arrange(desc(rowSums(across(where(is.numeric)))))
+
+tbl %>%
+  kable(
+    caption  = "Table 1: Monthly crime counts by category (Colchester, 2025)",
+    booktabs = TRUE
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+    font_size  = 12,
+    full_width = TRUE
+  ) %>%
+  row_spec(1, bold = TRUE, color = "white", background = "#c0392b") %>%
+  column_spec(1, bold = TRUE)
+```
+
+Even at a glance, one category stands out well above the rest in every single month.
+
+## Crime Distribution and Dominant Categories
+
+Figure 1 shows the total number of recorded incidents per crime category across 2025.
+
+```{r bar-chart}
+# Count and rank crime categories
+totals <- crime %>%
+  count(category, sort = TRUE) %>%
+  mutate(
+    pct      = n / sum(n),
+    category = fct_reorder(category, n)
+  )
+
+ggplot(totals, aes(x = category, y = n, fill = n)) +
+  geom_col(show.legend = FALSE, width = 0.75) +
+  geom_text(aes(label = comma(n)), hjust = -0.15, size = 3.2, colour = "grey30") +
+  scale_fill_gradient(low = "#f8c8c2", high = "#c0392b") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)), labels = comma) +
+  coord_flip() +
+  labs(
+    title    = "Figure 1: Total crime incidents by category, Colchester 2025",
+    subtitle = "Violent crime accounts for more than 40% of all recorded incidents",
+    x        = NULL,
+    y        = "Number of incidents"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold"),
+    panel.grid.major.y = element_blank()
+  )
+```
+
+Violent crime is clearly the predominant category in Colchester, representing approximately 41% of all recorded incidents and exceeding the second most frequent category, shoplifting, by nearly 29 percentage points. The remaining twelve categories, from anti-social behaviour and public order offences down to possession of weapons, together account for less than what violent crime alone produces. This figure is broadly consistent with wider statistics for the area: according to CrimeRate (2025), violent crime and sexual offences account for approximately 46.5% of all crimes recorded across the Colchester postcode area, and the town's overall crime rate sits around 35% above the Essex average. The underlying reasons for this elevated proportion fall outside the scope of this dataset and would require further investigation.
+
+Figure 2 complements this by showing the proportional breakdown of each category.
+
+```{r dot-plot}
+ggplot(totals, aes(x = pct, y = category, colour = pct)) +
+  geom_segment(aes(x = 0, xend = pct, yend = category),
+               colour = "grey75", linewidth = 0.6) +
+  geom_point(size = 5, show.legend = FALSE) +
+  geom_text(aes(label = percent(pct, accuracy = 0.1)),
+            hjust = -0.4, size = 3, colour = "grey30") +
+  scale_x_continuous(labels = percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.15))) +
+  scale_colour_gradient(low = "#f8c8c2", high = "#c0392b") +
+  labs(
+    title    = "Figure 2: Proportional share of each crime category",
+    subtitle = "Violent crime represents 41% of all incidents, nearly 29 points above shoplifting",
+    x        = "Share of total incidents",
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold"),
+    panel.grid.major.y = element_blank()
+  )
+```
+
+Shoplifting and anti-social behaviour follow as the next largest categories at around 12% and 10% respectively, while the remaining offence types cluster below 8%, with several sitting under 2%.
+
+The picture changes when crime is examined over time rather than in aggregate. Figure 3 plots the total number of incidents recorded each month, together with a LOESS smoother to help identify the underlying trend.
+
+```{r time-series}
+ggplot(merged, aes(x = month_date, y = total_crimes)) +
+  geom_line(colour = "#2c3e50", linewidth = 1) +
+  geom_point(aes(colour = total_crimes), size = 4, show.legend = FALSE) +
+  geom_smooth(method = "loess", se = TRUE, colour = "#2980b9",
+              fill = "#aed6f1", alpha = 0.35, linewidth = 0.9) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b") +
+  scale_y_continuous(limits = c(380, 640)) +
+  scale_colour_gradient(low = "#aed6f1", high = "#1a5276") +
+  labs(
+    title    = "Figure 3: Monthly crime totals in Colchester, 2025",
+    subtitle = "LOESS smoother highlights clear seasonality across the year",
+    x        = "Month",
+    y        = "Total incidents"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+There is a clear pattern of seasonality, with incidents rising from a low of 408 in January, climbing through spring, peaking at 598 in May, and then gradually declining again toward the end of the year. This wave-like pattern is not random noise but a consistent feature of the data, and it raises an obvious question: what is driving it? Section 5 explores the relationship with weather conditions in detail, but the shape of the curve already hints at a connection with the annual temperature cycle.
+
+Not all crime types follow this pattern in the same way. Figure 4 shows the monthly evolution of each crime category.
+
+```{r interactive-ts, fig.height=6}
+cat_monthly %>%
+  plot_ly(
+    x     = ~month_date,
+    y     = ~count,
+    color = ~category,
+    type  = "scatter",
+    mode  = "lines+markers",
+    hovertemplate = "<b>%{x|%B %Y}</b><br>Incidents: %{y}<extra>%{fullData.name}</extra>"
+  ) %>%
+  layout(
+    title     = list(text = "Figure 4: Monthly incidents by crime category", x = 0),
+    xaxis     = list(title = "Month", tickformat = "%b"),
+    yaxis     = list(title = "Incidents"),
+    legend    = list(title = list(text = "Category")),
+    hovermode = "closest"
+  )
+```
+
+Violent crime follows the seasonal trend quite closely, but shoplifting shows a noticeable secondary spike in December, likely linked to the increase in retail activity around the festive period. Anti-social behaviour, which tends to happen outdoors, tracks the warmest months most faithfully of all.
+
+## What Happens After an Incident is Recorded
+
+A final aspect of the crime data worth examining is how cases are resolved. Figure 5 shows the distribution of outcomes for each crime category.
+
+```{r outcomes-bar}
+# Group and compute outcome proportions
+outcomes <- crime %>%
+  mutate(
+    outcome_group = case_when(
+      str_detect(outcome_status, "no suspect")                               ~ "No suspect identified",
+      str_detect(outcome_status, "Unable to prosecute")                     ~ "Unable to prosecute",
+      str_detect(outcome_status, "investigation")                           ~ "Under investigation",
+      str_detect(outcome_status, "court|Court")                             ~ "Court outcome",
+      str_detect(outcome_status, "caution|resolution|interest|organisation") ~ "Other resolution",
+      TRUE                                                                   ~ "Unknown / Not stated"
+    )
+  ) %>%
+  count(category, outcome_group) %>%
+  group_by(category) %>%
+  mutate(pct = n / sum(n)) %>%
+  ungroup()
+
+pal_out <- c(
+  "No suspect identified" = "#c0392b",
+  "Unable to prosecute"   = "#e67e22",
+  "Under investigation"   = "#f1c40f",
+  "Court outcome"         = "#27ae60",
+  "Other resolution"      = "#2980b9",
+  "Unknown / Not stated"  = "#95a5a6"
+)
+
+ggplot(outcomes,
+       aes(x    = fct_reorder(category, pct, .fun = function(x) x[1]),
+           y    = pct,
+           fill = outcome_group)) +
+  geom_col(width = 0.75) +
+  scale_fill_manual(values = pal_out) +
+  scale_y_continuous(labels = percent_format()) +
+  coord_flip() +
+  labs(
+    title    = "Figure 5: Outcome distribution by crime category",
+    subtitle = "The vast majority of crimes result in no suspect being identified",
+    x        = NULL,
+    y        = "Proportion of cases",
+    fill     = "Outcome"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title      = element_text(face = "bold"),
+    legend.position = "bottom",
+    legend.key.size = unit(0.4, "cm")
+  )
+```
+
+---
+
+Across almost every category, the most common result is that the investigation closes with no suspect identified. This is particularly notable for violent crime: given its volume, the fact that roughly half of cases end without a suspect being identified represents a substantial number of unresolved incidents. Drug offences are a partial exception, showing a relatively higher proportion of prosecutions, which makes sense since a drugs arrest typically precedes the formal recording of the crime rather than following from an investigation.
+
+# Climate in Colchester
+
+## Temperature Across the Year
+
+Before examining whether weather influences crime, it is useful to understand what the climate in Colchester actually looked like in 2025. Figure 6 shows the distribution of daily average temperatures across all 365 days of the year.
+
+```{r temp-histogram}
+# Temperature histogram with density curve
+ggplot(temp, aes(x = TemperatureCAvg)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 30, fill = "#2980b9", colour = "white", alpha = 0.8) +
+  geom_density(colour = "#1a252f", linewidth = 1.1) +
+  geom_vline(aes(xintercept = mean(TemperatureCAvg, na.rm = TRUE)),
+             colour = "#c0392b", linetype = "dashed", linewidth = 0.9) +
+  annotate("text",
+           x      = mean(temp$TemperatureCAvg) + 1.2,
+           y      = 0.055,
+           label  = paste0("Mean = ", round(mean(temp$TemperatureCAvg), 1), "°C"),
+           colour = "#c0392b", size = 3.5, hjust = 0) +
+  labs(
+    title    = "Figure 6: Distribution of daily average temperature, Colchester 2025",
+    subtitle = "Most days fall between 7 and 17 degrees; sub-zero days are uncommon",
+    x        = "Daily average temperature (°C)",
+    y        = "Density"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+The distribution is roughly unimodal, with most days falling between 7 and 17 degrees Celsius and a mean of around 11 degrees. Sub-zero days were relatively uncommon, with only a handful of winter days dipping below freezing, while the warmest recorded daily average was just over 23 degrees in the summer months.
+
+Figure 7 breaks this down further by showing the temperature distribution for each month separately.
+
+```{r ridge-plot, fig.height=7}
+# Ridge plot of monthly temperature distributions
+ggplot(temp, aes(x = TemperatureCAvg, y = fct_rev(month_label), fill = stat(x))) +
+  geom_density_ridges_gradient(scale = 3, rel_min_height = 0.01, colour = "white") +
+  scale_fill_gradient2(low = "#2980b9", mid = "#f1c40f", high = "#c0392b",
+                       midpoint = 12, guide = "colourbar") +
+  labs(
+    title    = "Figure 7: Monthly temperature distributions",
+    subtitle = "Each ridge represents the spread of daily averages within a given month",
+    x        = "Daily average temperature (°C)",
+    y        = NULL,
+    fill     = "Temp (°C)"
+  ) +
+  theme_ridges(grid = FALSE, center_axis_labels = TRUE) +
+  theme(
+    plot.title      = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```
+
+The progression from the narrow, cold distributions of January and February through to the warmer and slightly more dispersed distributions of June and July, and then back again, traces the annual thermal cycle of the town clearly. What is also noticeable is that transitional months such as April and September tend to show wider distributions, reflecting the greater day-to-day variability that characterises periods between seasons.
+
+## Variability Within Months
+
+Figure 8 complements the ridge plots by showing how the distribution of daily temperatures varies across months.
+
+```{r boxplot-temp}
+ggplot(temp, aes(x = month_label, y = TemperatureCAvg, fill = month_label)) +
+  geom_boxplot(outlier.colour = "#c0392b", outlier.size = 1.8,
+               show.legend = FALSE, alpha = 0.8) +
+  geom_jitter(width = 0.12, alpha = 0.25, size = 0.9, colour = "grey30") +
+  scale_fill_manual(
+    values = colorRampPalette(c("#2980b9","#27ae60","#f39c12","#c0392b","#2980b9"))(12)
+  ) +
+  labs(
+    title    = "Figure 8: Daily average temperature by month",
+    subtitle = "Transitional months show the widest spread in daily temperatures",
+    x        = "Month",
+    y        = "Daily average temperature (°C)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+January stands out with a relatively narrow interquartile range, indicating more stable and consistently cold conditions. In contrast, April and September display much wider spreads, reflecting the greater variability typically associated with transitional seasons. The inclusion of jittered data points also highlights the presence of a few unusually warm or cold days within each month, which would otherwise be less visible in the summary statistics alone.
+
+Figure 9 shows the distribution of daily sunshine hours for each month using violin plots.
+
+```{r violin-sunshine, fig.height=5}
+ggplot(temp, aes(x = month_label, y = SunD1h, fill = month_label)) +
+  geom_violin(show.legend = FALSE, alpha = 0.85, trim = FALSE) +
+  geom_boxplot(width = 0.08, fill = "white", colour = "grey30",
+               outlier.size = 1, show.legend = FALSE) +
+  scale_fill_manual(
+    values = colorRampPalette(c("#34495e","#f39c12","#f1c40f","#34495e"))(12)
+  ) +
+  labs(
+    title    = "Figure 9: Daily sunshine hours by month",
+    subtitle = "Winter months cluster near zero; summer months show greater variability",
+    x        = "Month",
+    y        = "Sunshine hours (h)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+Summer months such as June and July have wide distributions skewed toward more sunshine, yet still contain days with very limited sun due to cloud cover. November and December are almost entirely compressed near zero, with very little variation from day to day. This contrast between the seasons is sharper for sunshine hours than for temperature, and will prove relevant when examining which climate variables are most associated with changes in crime rates.
+
+# Crime Meets Climate
+
+## The Temperature Connection
+
+Having established the independent patterns of both crime and climate, the analysis now turns to the relationship between them. Figure 10 plots total monthly crime against average monthly temperature, with each point labelled by month.
+
+```{r scatter-temp-crime}
+ggplot(merged, aes(x = avg_temp, y = total_crimes, label = month_label)) +
+  geom_smooth(method = "lm", se = TRUE, colour = "#2980b9",
+              fill = "#aed6f1", alpha = 0.3, linewidth = 0.9) +
+  geom_point(aes(colour = avg_temp), size = 5, show.legend = FALSE) +
+  geom_text(vjust = -1, size = 3.2, colour = "grey30") +
+  scale_colour_gradient(low = "#2980b9", high = "#c0392b") +
+  scale_x_continuous(labels = function(x) paste0(x, "°C")) +
+  labs(
+    title    = "Figure 10: Monthly average temperature vs total crime count",
+    subtitle = "Warmer months are associated with higher incident volumes and OGIMET weather station (temp25.csv)",
+    x        = "Monthly average temperature (°C)",
+    y        = "Total crimes"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+The positive association is clear: warmer months consistently record more incidents. The linear fit and its confidence interval suggest a fairly steady relationship rather than one driven by a single outlier month. This is consistent with the broader criminological literature on the so-called heat hypothesis, which proposes that warmer conditions encourage more time spent outdoors, increasing the frequency of social interactions and, consequently, the opportunities for both conflict and opportunistic offending.
+
+Figure 11 adds further nuance by encoding rainfall through bubble size and sunshine hours through colour.
+
+```{r interactive-scatter}
+plot_ly(
+  merged,
+  x         = ~avg_temp,
+  y         = ~total_crimes,
+  size      = ~total_rain,
+  color     = ~sun_hours,
+  text      = ~paste0(
+    "<b>", month_label, "</b><br>",
+    "Avg temp: ",     round(avg_temp,   1), "°C<br>",
+    "Total crimes: ", total_crimes,         "<br>",
+    "Rainfall: ",     round(total_rain, 1), " mm<br>",
+    "Sun hours: ",    round(sun_hours,  1), " h"
+  ),
+  hoverinfo = "text",
+  type      = "scatter",
+  mode      = "markers",
+  marker    = list(sizemode = "diameter", opacity = 0.75, sizeref = 0.5)
+) %>%
+  colorbar(title = "Sun hours") %>%
+  layout(
+    title      = list(
+      text = "Figure 11: Temperature vs crime with rainfall (bubble size) and sunshine (colour) and OGIMET weather station (temp25.csv)",
+      x    = 0
+    ),
+    xaxis      = list(title = "Monthly avg temperature (°C)"),
+    yaxis      = list(title = "Total crimes"),
+    showlegend = FALSE
+  )
+```
+
+Months with higher rainfall do not appear to cluster systematically in any particular part of the chart, which suggests that precipitation does not exert a strong independent influence on crime volumes once temperature is accounted for. The warmer-coloured bubbles tend to sit toward the upper right, reinforcing the temperature story rather than adding a new one.
+
+## A Broader View of the Relationships
+
+Figure 12 examines all bivariate combinations across crime and climate variables simultaneously.
+
+```{r pair-plot, fig.height=7, fig.width=9}
+pairs_df <- merged %>%
+  select(
+    `Crimes`    = total_crimes,
+    `Avg Temp`  = avg_temp,
+    `Rainfall`  = total_rain,
+    `Sun Hours` = sun_hours,
+    `Avg Wind`  = avg_wind,
+    `Humidity`  = avg_humid
+  )
+
+ggpairs(
+  pairs_df,
+  lower = list(continuous = wrap("smooth", method = "lm",
+                                 colour = "#2980b9", alpha = 0.6, linewidth = 0.7)),
+  diag  = list(continuous = wrap("densityDiag", fill = "#2980b9", alpha = 0.5)),
+  upper = list(continuous = wrap("cor", size = 4))
+) +
+  labs(title = "Figure 12: Pair plot of climate and crime variables") +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Temperature, in its various forms, shows the most consistent positive relationship with crime counts. Sunshine hours are also positively correlated, though this largely follows from their close relationship with temperature. Humidity, which tends to be higher in colder and damper months, is negatively correlated with crime, effectively acting as a proxy for unfavourable outdoor conditions. Rainfall and wind speed show weaker and less consistent signals.
+
+Figure 13 summarises these relationships numerically in a correlation matrix.. The strongest correlation with total crime is with average temperature (r = 0.68), followed by maximum temperature and sunshine hours. Humidity shows the strongest negative correlation (r = -0.56). These values are based on only twelve monthly data points, so caution is warranted in interpreting their magnitude, but the directional consistency across multiple temperature-related variables adds confidence to the overall finding.
+
+```{r correlation}
+# Correlation matrix
+cor_df <- merged %>%
+  select(total_crimes, avg_temp, max_temp, min_temp,
+         total_rain, sun_hours, avg_wind, avg_humid)
+
+cor_m <- cor(cor_df, use = "complete.obs")
+
+corrplot(
+  cor_m,
+  method      = "color",
+  type        = "upper",
+  order       = "hclust",
+  addCoef.col = "black",
+  number.cex  = 0.85,
+  tl.col      = "grey20",
+  tl.srt      = 45,
+  col         = colorRampPalette(c("#2980b9", "white", "#c0392b"))(200),
+  title       = "Figure 13: Correlation matrix, climate and crime variables and OGIMET weather station (temp25.csv)",
+  mar         = c(0, 0, 2, 0)
+)
+```
+
+The strongest correlation with total crime is with average temperature (r = 0.68), followed by maximum temperature and sunshine hours. Humidity shows the strongest negative correlation (r = -0.56). These values are based on only twelve monthly data points, so caution is warranted in interpreting their magnitude, but the directional consistency across multiple temperature-related variables adds confidence to the overall finding.
+
+## Two Series, One Story
+
+Figure 14 places the crime count and the average temperature on the same chart using a dual axis.
+
+```{r dual-axis-ts}
+# Rescale temperature to match the crime axis for dual-axis plot
+sc <- list(
+  slope     = (max(merged$total_crimes) - min(merged$total_crimes)) /
+              (max(merged$avg_temp)     - min(merged$avg_temp)),
+  intercept = min(merged$total_crimes) -
+              min(merged$avg_temp) *
+              (max(merged$total_crimes) - min(merged$total_crimes)) /
+              (max(merged$avg_temp)     - min(merged$avg_temp))
+)
+
+temp_scaled <- merged$avg_temp * sc$slope + sc$intercept
+
+ggplot(merged, aes(x = month_date)) +
+  geom_col(aes(y = total_crimes), fill = "#c0392b", alpha = 0.6, width = 25) +
+  geom_line(aes(y = temp_scaled), colour = "#2980b9", linewidth = 1.3) +
+  geom_point(aes(y = temp_scaled), colour = "#1a5276", size = 3) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b") +
+  scale_y_continuous(
+    name     = "Total crimes",
+    sec.axis = sec_axis(
+      transform = ~ (. - sc$intercept) / sc$slope,
+      name      = "Avg temperature (°C)"
+    )
+  ) +
+  labs(
+    title    = "Figure 14: Monthly crime count (bars) and average temperature (line)",
+    subtitle = "Both series follow a similar arc across the year and OGIMET weather station (temp25.csv)",
+    x        = "Month"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold"),
+    axis.title.y.right = element_text(colour = "#2980b9"),
+    axis.title.y.left  = element_text(colour = "#c0392b")
+  )
+```
+
+The two series track each other closely across the year, both rising through spring, holding relatively high through summer and declining through autumn and into winter. The parallel movement of the two lines is hard to dismiss as coincidence, and it provides an intuitive summary of the main finding of this section.
+
+## Different Crimes, Different Responses
+
+Figure 15 applies LOESS smoothing to the six most frequent crime categories individually to reveal whether the seasonal pattern holds across all offence types.
+
+```{r smoothing-categories, fig.height=7}
+# Smoothed trends for top 6 categories
+top6 <- totals %>% slice_max(n, n = 6) %>% pull(category)
+
+cat_monthly %>%
+  filter(category %in% top6) %>%
+  ggplot(aes(x = month_date, y = count, colour = category)) +
+  geom_line(alpha = 0.4, linewidth = 0.8) +
+  geom_point(alpha = 0.5, size = 2) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 1.3) +
+  scale_x_date(date_breaks = "2 months", date_labels = "%b") +
+  scale_colour_brewer(palette = "Set1") +
+  facet_wrap(~category, scales = "free_y", ncol = 2) +
+  labs(
+    title    = "Figure 15: Smoothed monthly trends for the six most frequent crime types",
+    subtitle = "Violent crime and anti-social behaviour show the clearest warm-season peaks and OGIMET weather station (temp25.csv)",
+    x        = "Month",
+    y        = "Monthly incidents",
+    colour   = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title      = element_text(face = "bold"),
+    legend.position = "none",
+    strip.text      = element_text(face = "bold")
+  )
+```
+
+---
+
+Violent crime and anti-social behaviour both peak clearly in the warmer months, consistent with the outdoor exposure argument. Shoplifting, however, shows a flatter profile with a secondary rise toward December, pointing to the role of the retail calendar rather than temperature. Vehicle crime shows less seasonality than the others, which may reflect the fact that it depends more on target availability than on where people choose to spend their time outdoors.
+
+# Geographic Distribution
+
+## Where Crime Happens in Colchester
+
+The spatial dimension of crime adds another layer to the analysis. Figure 16 maps all recorded incidents by category across the town.
+
+```{r static-map, fig.height=6}
+# Map of crime locations
+col_cat <- c(
+  "Violent Crime"         = "#c0392b",
+  "Shoplifting"           = "#e67e22",
+  "Anti Social Behaviour" = "#f1c40f",
+  "Public Order"          = "#27ae60",
+  "Criminal Damage Arson" = "#8e44ad",
+  "Other Theft"           = "#2980b9",
+  "Vehicle Crime"         = "#16a085",
+  "Drugs"                 = "#d35400",
+  "Burglary"              = "#2c3e50",
+  "Bicycle Theft"         = "#7f8c8d",
+  "Other Crime"           = "#1abc9c",
+  "Robbery"               = "#e74c3c",
+  "Theft From The Person" = "#9b59b6",
+  "Possession Of Weapons" = "#34495e"
+)
+
+map_pts <- crime %>%
+  group_by(category) %>%
+  group_modify(~ slice_sample(.x, n = min(nrow(.x), 200))) %>%
+  ungroup()
+
+ggplot(map_pts, aes(x = long, y = lat, colour = category)) +
+  geom_point(size = 0.9, alpha = 0.6) +
+  scale_colour_manual(values = col_cat, name = "Category") +
+  coord_quickmap(xlim = c(0.85, 0.94), ylim = c(51.87, 51.91)) +
+  labs(
+    title    = "Figure 16: Spatial distribution of crime incidents, Colchester 2025",
+    subtitle = "Town centre concentration is visible across most crime types",
+    x        = "Longitude",
+    y        = "Latitude"
+  ) +
+  guides(colour = guide_legend(override.aes = list(size = 3), ncol = 2)) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title       = element_text(face = "bold"),
+    legend.key.size  = unit(0.4, "cm"),
+    legend.text      = element_text(size = 8),
+    panel.background = element_rect(fill = "#eaf2f8", colour = NA),
+    panel.grid       = element_line(colour = "white")
+  )
+```
+
+Even without a background street map, the concentration of points around the town centre is unmistakable, particularly for violent crime and shoplifting. This is consistent with what is known about crime attractors: areas with high footfall, entertainment venues and retail provide both the opportunity and the anonymity that certain types of offending require. The more peripheral parts of the dataset, by contrast, show sparser distributions of anti-social behaviour and vehicle crime, which tend to occur in residential areas where the potential targets are different.
+
+Figure 17 provides an interactive version of the same geographic data.
+
+```{r leaflet-map, fig.height=6}
+# Interactive map with clustered markers
+pal_map <- colorFactor(
+  palette = unname(col_cat),
+  domain  = names(col_cat)
+)
+
+leaf_data <- crime %>%
+  filter(!is.na(lat), !is.na(long)) %>%
+  mutate(
+    popup_text = paste0(
+      "<b>", category, "</b><br>",
+      "<i>", street_name, "</i><br>",
+      "Month: ", month_label, "<br>",
+      "Outcome: ", outcome_status
+    )
+  )
+
+leaflet(leaf_data) %>%
+  addProviderTiles(providers$CartoDB.Positron, group = "Basemap") %>%
+  addCircleMarkers(
+    lng            = ~long,
+    lat            = ~lat,
+    radius         = 4,
+    color          = ~pal_map(category),
+    fillOpacity    = 0.7,
+    stroke         = FALSE,
+    popup          = ~popup_text,
+    clusterOptions = markerClusterOptions(),
+    group          = "Crime markers"
+  ) %>%
+  addCircleMarkers(
+    lng         = ~long,
+    lat         = ~lat,
+    radius      = 6,
+    color       = "#c0392b",
+    fillColor   = "#c0392b",
+    fillOpacity = 0.08,
+    stroke      = FALSE,
+    group       = "Density overlay"
+  ) %>%
+  addLegend(
+    position = "bottomright",
+    pal      = pal_map,
+    values   = ~category,
+    title    = "Crime category",
+    opacity  = 0.85
+  ) %>%
+  addLayersControl(
+    overlayGroups = c("Crime markers", "Density overlay"),
+    options       = layersControlOptions(collapsed = FALSE)
+  ) %>%
+  hideGroup("Density overlay")
+```
+
+---
+
+Clicking on any marker reveals the crime category, street name and recorded outcome for that incident. The clustering option groups nearby markers together at lower zoom levels, which helps avoid visual clutter while still allowing the user to drill down to individual incidents anywhere in the town.
+
+# Discussion and Conclusions
+
+This analysis set out to explore crime patterns in Colchester in 2025 and to examine whether weather conditions can help explain those patterns. Taken together, the data tell a fairly coherent story.
+
+One of the most important findings is the extent to which violent crime dominates the local policing picture. With over 2,400 recorded incidents, it accounts for more than 40% of all offences and dwarfs every other category. This is unlikely to be purely a product of reporting practices; it more plausibly reflects specific features of Colchester's social environment, including the presence of the garrison and the concentration of nighttime activity in the town centre. The fact that a large proportion of these cases close with no suspect identified adds a further dimension to this picture, suggesting that the volume of violent incidents places significant pressure on investigative resources.
+
+The seasonal pattern in overall crime is real and consistent with what the climate data would predict. Total incidents follow a wave-like trajectory across the year that closely mirrors the rise and fall of average temperatures. The correlation between monthly average temperature and total crime count stands at approximately 0.68, though not all categories respond equally: anti-social behaviour tracks temperature most closely, while shoplifting shows an additional December peak driven by the retail calendar rather than weather.
+
+The geographic patterns also tell an interesting story. Most crime categories cluster around the town centre, which aligns with the idea that areas with high footfall naturally generate more opportunities for crime.
+
+---
+
+# References
+
+- Brantingham, P. L., & Brantingham, P. J. (1995). Criminality of place: Crime generators and crime attractors. *European Journal on Criminal Policy and Research*, 3(3), 5-26.
+- CrimeRate (2025). *Colchester crime and safety statistics*. https://crimerate.co.uk/essex/colchester
+- Cohn, E. G. (1990). Weather and crime. *British Journal of Criminology*, 30(1), 51-64.
+- R Core Team (2024). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing.
+- Rotton, J., & Cohn, E. G. (2000). Violence is a curvilinear function of temperature in Dallas: A replication. *Journal of Personality and Social Psychology*, 78(6), 1074.
+- UK Police API documentation: https://ukpolice.njtierney.com/reference/ukp_crime.html
+- OGIMET climate data interface: https://bczernecki.github.io/climate/reference/meteo_ogimet.html
+- Xie, Y., Allaire, J.J., & Grolemund, G. (2018). *R Markdown: The Definitive Guide*. Chapman and Hall/CRC. https://bookdown.org/yihui/rmarkdown/
+- ggridges documentation: https://wilkelab.org/ggridges/
+- GGally documentation: https://ggobi.github.io/ggally/
+- corrplot documentation: https://taiyun.github.io/corrplot/
+- plotly for R documentation: https://plotly.com/r/
+- leaflet for R documentation: https://rstudio.github.io/leaflet/
+- kableExtra documentation: https://haozhu233.github.io/kableExtra/
+
